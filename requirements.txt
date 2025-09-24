@@ -1,0 +1,5 @@
+datasets
+httpx
+tiktoken
+rich
+pygame

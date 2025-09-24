@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pong</title>
+    <style>
+        body {
+            background-color: #111;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            font-family: 'Courier New', Courier, monospace;
+        }
+        canvas {
+            background-color: #000;
+            border: 2px solid #fff;
+        }
+        h1 {
+            color: #fff;
+            position: absolute;
+            top: 20px;
+            font-size: 3rem;
+        }
+        .controls {
+            color: #555;
+            position: absolute;
+            top: 50%;
+            transform: translateY(-50%);
+            font-size: 3rem;
+            font-weight: bold;
+            text-align: center;
+        }
+        .controls.left {
+            left: 15%;
+        }
+        .controls.right {
+            right: 15%;
+        }
+        .stats {
+            color: #fff;
+            position: absolute;
+            bottom: 20px;
+            font-size: 1.5rem;
+            text-align: center;
+            width: 100%;
+        }
+        .stats p {
+            display: inline-block;
+            margin: 0 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="controls left">
+        <p>W</p>
+        <p>S</p>
+    </div>
+    <h1><span id="player1-score">0</span> - <span id="player2-score">0</span></h1>
+    <canvas id="pongCanvas"></canvas>
+    <div class="controls right">
+        <p>↑</p>
+        <p>↓</p>
+    </div>
+
+    <div class="stats">
+        <p>Speed Factor: <span id="ball-speed-factor">1.00</span>x</p>
+        <p>Angle: <span id="ball-angle">0</span>°</p>
+        <p>Spin: <span id="ball-spin">0</span></p>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('pongCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // Game constants
+        const PADDLE_WIDTH = 15;
+        const PADDLE_HEIGHT = 100;
+        const BALL_RADIUS = 10;
+        const PADDLE_SPEED = 8;
+        const MAX_BOUNCE_ANGLE = 5 * Math.PI / 12; // 75 degrees
+        const SPIN_FACTOR = 0.020;
+        const ROTATION_GAIN = 1.0; // visual rotation (rad/frame) per unit of spinY
+        const PADDLE_CURVATURE = 15;
+        const WINNING_SCORE = 5;
+        const MAX_SPEED = 30; // Set a maximum speed for the ball
+        let ballSpeedX = 7;
+        let ballSpeedY = 7;
+        const BASE_SPEED = Math.sqrt(ballSpeedX * ballSpeedX + ballSpeedY * ballSpeedY);
+
+        // Set canvas dimensions
+        canvas.width = 800;
+        canvas.height = 600;
+
+        // Game objects
+        const player1 = {
+            x: 10,
+            y: canvas.height / 2 - PADDLE_HEIGHT / 2,
+            width: PADDLE_WIDTH,
+            height: PADDLE_HEIGHT,
+            score: 0,
+            dy: 0,
+            color: '#1e90ff' // Dodger Blue
+        };
+
+        const player2 = {
+            x: canvas.width - PADDLE_WIDTH - 10,
+            y: canvas.height / 2 - PADDLE_HEIGHT / 2,
+            width: PADDLE_WIDTH,
+            height: PADDLE_HEIGHT,
+            score: 0,
+            dy: 0,
+            color: '#ff4500' // Orange Red
+        };
+
+        const ball = {
+            x: canvas.width / 2,
+            y: canvas.height / 2,
+            radius: BALL_RADIUS,
+            dx: ballSpeedX,
+            dy: ballSpeedY,
+            spinY: 0,
+            angle: 0,   // current visual rotation angle (radians)
+            spin: 0     // current visual angular velocity (radians per frame)
+        };
+
+        // Score elements
+        const player1ScoreElem = document.getElementById('player1-score');
+        const player2ScoreElem = document.getElementById('player2-score');
+
+        // Stats elements
+        const ballSpeedFactorElem = document.getElementById('ball-speed-factor');
+        const ballAngleElem = document.getElementById('ball-angle');
+        const ballSpinElem = document.getElementById('ball-spin');
+
+        // --- Paddle Visuals ---
+        function createPaddleTexture(baseColor) {
+            const textureCanvas = document.createElement('canvas');
+            const textureCtx = textureCanvas.getContext('2d');
+            const size = 32;
+            textureCanvas.width = size;
+            textureCanvas.height = size;
+
+            // Parse the base color
+            const r_base = parseInt(baseColor.slice(1, 3), 16);
+            const g_base = parseInt(baseColor.slice(3, 5), 16);
+            const b_base = parseInt(baseColor.slice(5, 7), 16);
+
+            const imageData = textureCtx.createImageData(size, size);
+            const data = imageData.data;
+
+            for (let y = 0; y < size; y++) {
+                for (let x = 0; x < size; x++) {
+                    const i = (y * size + x) * 4;
+                    // Simple sine wave pattern for texture
+                    const value = Math.abs(Math.sin(x * 0.3) + Math.sin(y * 0.3)) * 40;
+                    data[i] = r_base + value;
+                    data[i + 1] = g_base + value;
+                    data[i + 2] = b_base + value;
+                    data[i + 3] = 255; // Alpha
+                }
+            }
+            textureCtx.putImageData(imageData, 0, 0);
+            return ctx.createPattern(textureCanvas, 'repeat');
+        }
+
+        player1.texture = createPaddleTexture(player1.color);
+        player2.texture = createPaddleTexture(player2.color);
+
+        function drawPaddle(paddle) {
+            ctx.fillStyle = paddle.texture;
+            ctx.beginPath();
+
+            if (paddle.x < canvas.width / 2) { // Left paddle
+                const { x, y, width: w, height: h } = paddle;
+                ctx.moveTo(x, y);
+                ctx.lineTo(x, y + h);
+                ctx.lineTo(x + w, y + h);
+                ctx.quadraticCurveTo(x + w + PADDLE_CURVATURE, y + h / 2, x + w, y);
+                ctx.closePath();
+            } else { // Right paddle
+                const { x, y, width: w, height: h } = paddle;
+                ctx.moveTo(x + w, y);
+                ctx.lineTo(x + w, y + h);
+                ctx.lineTo(x, y + h);
+                ctx.quadraticCurveTo(x - PADDLE_CURVATURE, y + h / 2, x, y);
+                ctx.closePath();
+            }
+            ctx.fill();
+        }
+
+        // Draw functions
+        function drawRect(x, y, w, h, color) {
+            ctx.fillStyle = color;
+            ctx.fillRect(x, y, w, h);
+        }
+
+        function drawCircle(x, y, r, color) {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, Math.PI * 2, false);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        // Draw a four-quadrant patterned ball that rotates with ball.angle
+        function drawBall(b) {
+            const r = b.radius;
+            ctx.save();
+            ctx.translate(b.x, b.y);
+            ctx.rotate(b.angle);
+
+            // Clip to circular ball
+            ctx.beginPath();
+            ctx.arc(0, 0, r, 0, Math.PI * 2);
+            ctx.closePath();
+            ctx.clip();
+
+            // Quadrant colors (alternating)
+            const light = '#f5f5f5';
+            const dark  = '#1a1a1a';
+
+            // Top-right (Q1) and bottom-left (Q3) = light
+            ctx.fillStyle = light;
+            ctx.fillRect(0, -r,  r,  r);  // Q1
+            ctx.fillRect(-r, 0,  r,  r);  // Q3
+
+            // Top-left (Q2) and bottom-right (Q4) = dark
+            ctx.fillStyle = dark;
+            ctx.fillRect(-r, -r, r,  r);  // Q2
+            ctx.fillRect(0,   0,  r,  r); // Q4
+
+            // Seam lines to emphasize rotation
+            ctx.strokeStyle = '#000000';
+            ctx.lineWidth = Math.max(1, r * 0.08);
+            ctx.beginPath();
+            ctx.moveTo(-r, 0);
+            ctx.lineTo(r, 0);
+            ctx.moveTo(0, -r);
+            ctx.lineTo(0, r);
+            ctx.stroke();
+
+            // Outer rim
+            ctx.lineWidth = Math.max(1, r * 0.10);
+            ctx.strokeStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(0, 0, r - ctx.lineWidth * 0.5, 0, Math.PI * 2);
+            ctx.stroke();
+
+            ctx.restore();
+        }
+
+        function drawNet() {
+            for (let i = 0; i < canvas.height; i += 15) {
+                drawRect(canvas.width / 2 - 1, i, 2, 10, 'white');
+            }
+        }
+
+        function resetScores() {
+            player1.score = 0;
+            player2.score = 0;
+            player1ScoreElem.textContent = player1.score;
+            player2ScoreElem.textContent = player2.score;
+        }
+
+        // Reset ball to center
+        function resetBall(servingTo) {
+            ball.x = canvas.width / 2;
+            ball.y = servingTo.y + servingTo.height / 2;
+            ball.spinY = 0;
+
+            // Reverse direction and reset speed
+            const newDirection = ball.dx > 0 ? -1 : 1;
+            ball.dx = newDirection * ballSpeedX;
+            ball.dy = (Math.random() > 0.5 ? 1 : -1) * ballSpeedY;
+        }
+
+        // Keyboard input handling
+        const keys = {
+            w: false,
+            s: false,
+            ArrowUp: false,
+            ArrowDown: false
+        };
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key in keys) {
+                keys[e.key] = true;
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            if (e.key in keys) {
+                keys[e.key] = false;
+            }
+        });
+
+        function updatePaddleMovement() {
+            // Reset vertical movement velocity
+            player1.dy = 0;
+            player2.dy = 0;
+
+            // Player 1 (W, S)
+            if (keys.w) player1.dy = -PADDLE_SPEED;
+            if (keys.s) player1.dy = PADDLE_SPEED;
+
+            // Player 2 (Arrow Keys)
+            if (keys.ArrowUp) player2.dy = -PADDLE_SPEED;
+            if (keys.ArrowDown) player2.dy = PADDLE_SPEED;
+
+            // Apply movement and check boundaries
+            player1.y += player1.dy;
+            player2.y += player2.dy;
+
+            if (player1.y < 0) player1.y = 0;
+            if (player1.y > canvas.height - player1.height) player1.y = canvas.height - player1.height;
+            if (player2.y < 0) player2.y = 0;
+            if (player2.y > canvas.height - player2.height) player2.y = canvas.height - player2.height;
+        }
+
+        // Game loop
+        function update() {
+            // Move paddles
+            updatePaddleMovement();
+
+            // Apply spin
+            ball.dy += ball.spinY;
+
+            // Update visual rotation based on the current spin amount
+            // spinY is the physical spin used in trajectory; we mirror it visually.
+            ball.spin = ball.spinY * ROTATION_GAIN;           // rad/frame
+            ball.angle = (ball.angle + ball.spin) % (Math.PI * 2);
+
+            // Move ball
+            ball.x += ball.dx;
+            ball.y += ball.dy;
+
+            // Wall collision (top/bottom)
+            if (ball.y + ball.radius > canvas.height || ball.y - ball.radius < 0) {
+                ball.dy *= -1;
+            }
+
+            // Paddle collision
+            // Player 1
+            if (ball.dx < 0 && ball.x - ball.radius < player1.x + player1.width && ball.x > player1.x) {
+                if (ball.y + ball.radius > player1.y && ball.y - ball.radius < player1.y + player1.height) {
+                    // Calculate intersection point and bounce angle
+                    let intersectY = (player1.y + (player1.height / 2)) - ball.y;
+                    let normalizedIntersectY = intersectY / (player1.height / 2);
+                    let bounceAngle = normalizedIntersectY * MAX_BOUNCE_ANGLE;
+
+                    // Increase speed and calculate new velocity
+                    let currentSpeed = Math.sqrt(ball.dx * ball.dx + ball.dy * ball.dy);
+                    let newSpeed = Math.min(currentSpeed * 1.2, MAX_SPEED);
+                    ball.dx = newSpeed * Math.cos(bounceAngle);
+                    ball.dy = newSpeed * -Math.sin(bounceAngle);
+
+                    // Apply spin
+                    ball.spinY = player1.dy * SPIN_FACTOR;
+                }
+            }
+
+            // Player 2
+            if (ball.dx > 0 && ball.x + ball.radius > player2.x && ball.x < player2.x + player2.width) {
+                if (ball.y + ball.radius > player2.y && ball.y - ball.radius < player2.y + player2.height) {
+                    // Calculate intersection point and bounce angle
+                    let intersectY = (player2.y + (player2.height / 2)) - ball.y;
+                    let normalizedIntersectY = intersectY / (player2.height / 2);
+                    let bounceAngle = normalizedIntersectY * MAX_BOUNCE_ANGLE;
+
+                    // Increase speed and calculate new velocity
+                    let currentSpeed = Math.sqrt(ball.dx * ball.dx + ball.dy * ball.dy);
+                    let newSpeed = Math.min(currentSpeed * 1.2, MAX_SPEED);
+                    ball.dx = -1 * newSpeed * Math.cos(bounceAngle);
+                    ball.dy = newSpeed * -Math.sin(bounceAngle);
+
+                    // Apply spin
+                    ball.spinY = player2.dy * SPIN_FACTOR;
+                }
+            }
+
+
+            // Score points
+            if (ball.x + ball.radius > canvas.width) {
+                player1.score++;
+                player1ScoreElem.textContent = player1.score;
+                if (player1.score >= WINNING_SCORE) {
+                    resetScores();
+                }
+                resetBall(player2);
+            } else if (ball.x - ball.radius < 0) {
+                player2.score++;
+                player2ScoreElem.textContent = player2.score;
+                if (player2.score >= WINNING_SCORE) {
+                    resetScores();
+                }
+                resetBall(player1);
+            }
+
+            // Clear canvas
+            drawRect(0, 0, canvas.width, canvas.height, '#000');
+
+            // Draw elements
+            drawNet();
+            drawPaddle(player1);
+            drawPaddle(player2);
+            drawBall(ball);
+
+            // Update stats display
+            const speed = Math.sqrt(ball.dx * ball.dx + ball.dy * ball.dy);
+            const speedFactor = speed / BASE_SPEED;
+            const angle = Math.atan2(ball.dy, ball.dx) * 180 / Math.PI;
+            ballSpeedFactorElem.textContent = speedFactor.toFixed(2);
+            ballAngleElem.textContent = angle.toFixed(2);
+            ballSpinElem.textContent = ball.spinY.toFixed(4);
+
+            // Next frame
+            requestAnimationFrame(update);
+        }
+
+        // Start the game
+        update();
+    </script>
+</body>
+</html>

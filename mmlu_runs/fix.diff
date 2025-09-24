@@ -1,0 +1,16 @@
+*** run_mmlu_r_2.py
+@@
+-from datasets import load_dataset
++from datasets import load_dataset, get_dataset_config_names
+@@
+-    ds_all = load_dataset("edinburgh-dawg/mmlu-redux-2.0", "all", split="test")
+-    subjects = sorted({x["subject"] for x in ds_all})
+-    grand_correct, grand_total = 0, 0
+-    for subj in subjects:
+-        subset = ds_all.filter(lambda x: x["subject"] == subj)
+-        corr, tot = run_subject(subj, subset)
++    subjects = get_dataset_config_names("edinburgh-dawg/mmlu-redux-2.0")
++    grand_correct = grand_total = 0
++    for subj in subjects:
++        ds = load_dataset("edinburgh-dawg/mmlu-redux-2.0", subj, split="test")
++        corr, tot = run_subject(subj, ds)

@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""
+Static-panel MMLU-Redux 2.0 evaluator
+
+  • --prefetch     : download every subject to HF cache then exit
+  • --resume       : skip subjects whose JSONL already exists
+  • -t / --think-max N : cap thinking tokens (default 512)
+
+Example:
+    python run_mmlu_fixed.py --prefetch
+    python run_mmlu_fixed.py --resume -t 2048
+"""
+
+from __future__ import annotations
+import argparse, json, os, signal, sys, shutil, textwrap, time, traceback
+from pathlib import Path
+from typing import Iterator, List, Dict
+
+import httpx, tiktoken
+from datasets import load_dataset, get_dataset_config_names, DownloadMode
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import (
+    Progress, BarColumn, TimeRemainingColumn,
+    TimeElapsedColumn, TextColumn
+)
+from rich.text import Text
+
+# ───────── CLI ──────────
+parser = argparse.ArgumentParser()
+parser.add_argument("--prefetch", action="store_true",
+                    help="download all subjects then exit")
+parser.add_argument("--resume", action="store_true",
+                    help="skip subjects already processed (jsonl exists)")
+parser.add_argument("-t", "--think-max", type=int, default=512,
+                    help="max thinking tokens (default 512)")
+args = parser.parse_args()
+
+# ───────── CONSTANTS ─────
+ENDPOINT        = os.getenv("LLM_ENDPOINT", "http://127.0.0.1:1234/v1/chat/completions")
+MODEL           = "qwen-30b-a3b"
+TEMPERATURE     = 0.7
+THINK_MAX       = args.think_max
+THINK_STOP      = "STOP"
+THINK_HEIGHT    = 48
+QUESTION_HEIGHT = 11
+ANSWER_HEIGHT   = 3
+RETRIES         = 3
+WRAP_WIDTH      = shutil.get_terminal_size((80, 24)).columns - 4
+
+ENC     = tiktoken.get_encoding("cl100k_base")
+CONSOLE = Console()
+OUT_DIR = Path("mmlu_runs"); OUT_DIR.mkdir(exist_ok=True)
+signal.signal(signal.SIGINT, lambda *_: (CONSOLE.print("\n[red]Abort"), sys.exit(1)))
+
+# ───────── helpers ───────
+def chat_req(msgs: List[Dict], *, stream=False):
+    payload = {"model": MODEL, "messages": msgs, "temperature": TEMPERATURE, "stream": stream}
+    for k in range(RETRIES):
+        try:
+            return httpx.stream("POST", ENDPOINT, json=payload, timeout=None) if stream \
+                   else httpx.post(ENDPOINT, json=payload, timeout=None)
+        except (httpx.RequestError, httpx.HTTPStatusError):
+            if k == RETRIES - 1: raise
+            time.sleep(2 ** k)
+
+def iter_sse(cm) -> Iterator[str]:
+    with cm as resp:
+        resp.raise_for_status()
+        for raw in resp.iter_lines():
+            if not raw: continue
+            s = raw.decode() if isinstance(raw, bytes) else raw
+            if not s.startswith("data:"): continue
+            s = s[5:].strip()
+            if s == "[DONE]": break
+            try:
+                data = json.loads(s)["choices"][0]
+                yield data.get("delta", {}).get("content", "") if "delta" in data else data.get("message", {}).get("content", "")
+            except json.JSONDecodeError:
+                continue
+
+def safe_load(subject):
+    #if subject != "default":
+        for attempt in range(3):
+            try:
+                return load_dataset("edinburgh-dawg/mmlu-redux-2.0",
+                                    subject,
+                                    split="test",
+                                    download_mode=DownloadMode.REUSE_CACHE_IF_EXISTS)
+            except Exception as e:
+                if attempt == 2:
+                    raise
+                CONSOLE.print(f"[yellow]{subject}: download failed ({e}), retrying…[/]")
+                time.sleep(2 ** attempt)
+
+# ───────── prefetch mode ─────
+if args.prefetch:
+    CONSOLE.print("[bold cyan]Prefetching all subjects…[/]")
+    for subj in get_dataset_config_names("edinburgh-dawg/mmlu-redux-2.0"):
+        try:
+            safe_load(subj)
+            CONSOLE.print(f"[green]✓ {subj}[/]")
+        except Exception as e:
+            CONSOLE.print(f"[red]✗ {subj} ({e})[/]")
+    CONSOLE.print("[bold green]Done.[/]")
+    sys.exit(0)
+
+# ───────── evaluator ───────
+def run_subject(name: str, ds, grand_c, grand_t) -> tuple[int,int]:
+    correct = total = 0
+    results = (OUT_DIR / f"{name}.jsonl").open("w")
+
+    progress = Progress(
+        "{task.description}", BarColumn(),
+        "[progress.percentage]{task.percentage:>3.0f}%",
+        "•", TimeElapsedColumn(),
+        "•", TimeRemainingColumn(),
+        "•", TextColumn("{task.fields[spd]} it/s {task.fields[lat]} s/it"),
+        "•", TextColumn("{task.fields[acc]}"),
+        "•", TextColumn("{task.fields[g_acc]}"),
+        console=CONSOLE, transient=False,
+    )
+    task = progress.add_task(f"[bold cyan]{name}",
+                             total=len(ds),
+                             spd="0.00",
+                             lat="—",
+                             acc="0/0 (0.0%)",
+                             g_acc="0/0 (0.0%)")
+
+    q_panel = Panel("", title="QUESTION", border_style="white", height=QUESTION_HEIGHT)
+    t_panel = Panel("", title="THINKING", border_style="cyan",  height=THINK_HEIGHT)
+    a_panel = Panel("", title="ANSWER",   border_style="green", height=ANSWER_HEIGHT)
+
+    CONSOLE.clear()
+    with Live(Group(q_panel, t_panel, a_panel, progress), console=CONSOLE, refresh_per_second=12):
+        for samp in ds:
+            tic = time.perf_counter()
+
+            # QUESTION
+            qtxt = samp["question"]
+            choices = "\n".join(f"{chr(65+i)}. {c}" for i, c in enumerate(samp["choices"]))
+            q_panel.renderable = Text(qtxt + "\n\n" + choices, style="bold white")
+
+            # THINKING
+            reasoning = ""
+            tok = 0
+            think_prompt = (
+                "You are a domain expert. Think step-by-step but stop after "
+                f"{THINK_MAX} tokens or when you output `{THINK_STOP}`.\n\n"
+                f"{qtxt}\n\n### Choices\n{choices}\n\n<think>"
+            )
+            t_msg=[{"role":"system","content":"Mode: think"},
+                   {"role":"user","content":think_prompt}]
+            for chunk in iter_sse(chat_req(t_msg, stream=True)):
+                tag = chunk.strip()
+                if tag in ("<think>", "</think>"): continue
+                reasoning += chunk
+                tok += len(ENC.encode(chunk))
+                wrapped = textwrap.wrap(reasoning, width=WRAP_WIDTH) or [""]
+                t_panel.renderable = Text("\n".join(wrapped[-THINK_HEIGHT:]), style="cyan")
+                if tok >= THINK_MAX or THINK_STOP in reasoning:
+                    break
+
+            # ANSWER
+            a_panel.renderable = Text("Thinking...", style="green")
+            ans_prompt = (
+                f"{qtxt}\n\n### Your reasoning\n{reasoning}\n\n### Choices\n{choices}\n\n"
+                "/no_think\nRespond with only ONE letter (A–D)."
+            )
+            ans_msg=[{"role":"system","content":"Mode: answer"},
+                     {"role":"user","content":ans_prompt}]
+            letter="?"
+            for chunk in iter_sse(chat_req(ans_msg, stream=True)):
+                for ch in chunk:
+                    if ch.upper() in "ABCD":
+                        letter = ch.upper(); break
+                if letter in "ABCD":
+                    break
+            a_panel.renderable = Text("Model Answered: "+letter+ ". Actual answer: "+ samp["answer"], style="bold green")
+
+            # update metrics
+            total += 1
+            if letter == chr(65 + samp["answer"]):
+                correct += 1
+            elapsed = time.perf_counter() - tic
+            progress.update(task,
+                            advance=1,
+                            spd=f"{1/elapsed:.2f}",
+                            lat=f"{elapsed:.2f}",
+                            acc=f"{correct}/{total} ({correct/total:.1%})",
+                            g_acc=f"{grand_c}/{grand_t} ({grand_c/grand_t:.1%})")
+
+            results.write(json.dumps({
+                "q": qtxt, "pred": letter,
+                "gold": chr(65+samp['answer']),
+                "reason": reasoning}) + "\n")
+
+    results.close()
+    return correct, total
+
+# ───────── MAIN ───────────
+def main():
+    grand_c = 0
+    grand_t = 0
+    for subj in get_dataset_config_names("edinburgh-dawg/mmlu-redux-2.0"):
+        if subj == "default":  # Explicitly skip "default"
+            CONSOLE.print(f"[grey70]Skipping {subj} (default)[/]")
+            continue
+        if args.resume and (OUT_DIR / f"{subj}.jsonl").exists():
+            CONSOLE.print(f"[grey70]Skipping {subj} (exists)[/]")
+            continue
+        try:
+            ds = safe_load(subj)
+        except Exception as e:
+            CONSOLE.print(f"[red]{subj}: failed after retries, skipping ({e})[/]")
+            traceback.print_exc()
+            continue
+        c, t = run_subject(subj, ds, grand_c, grand_t)
+        CONSOLE.print(f"{subj}: {c}/{t} = {c/t:.2%}")
+        grand_c += c
+        grand_t += t
+    if grand_t > 0:
+        CONSOLE.rule(f"[bold yellow]OVERALL ACCURACY: {grand_c / grand_t:.2%}")
+    else:
+        CONSOLE.print("[red]No questions were processed. Accuracy not available.[/]")
+
+
+if __name__ == "__main__":
+    main()
